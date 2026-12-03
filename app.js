@@ -12,6 +12,7 @@
   var BASE_DEFAULT = {};   // 那一天的七個欄位值（含兩種十大口徑）
   var BASE_PRESETS = {};   // 某幾票的快捷按鈕，例如 {foreign_fut: [-83000, -80000]}
   var FULL_DEFAULT = {};   // 每票的「滿分口數」預設值（build_site 從歷史推的）
+  var W_DEFAULT = { level: {}, flow: {} };   // 兩組權重的預設值
   var FULL_QUANTILE = 90;  // 那個預設值取的是 |偏離| 的第幾百分位（只拿來寫說明）
   var MA_PERIOD = 20;      // 乖離率的均線天數（月線）
   var BIAS_ALERT = 15;     // 正乖離超過這個百分比就標紅
@@ -56,6 +57,7 @@
     base: {},              // 五票各自的基準點。鍵是 chips.csv 的欄位名（七個，
                            // 十大兩種口徑各存一份），取值一律走 baseOf()
     full: {},              // 每票的「滿分口數」，鍵同上，取值走 fullOf()
+    w: { level: {}, flow: {} },   // 兩組權重，鍵是 CHIP_FIELDS 的 key（五個）
     baseFrom: null,        // 目前這組基準來自哪一天；手動調過就變 null（＝自訂）
     scope: 'all',          // 十大交易人口徑：'all' 所有契約 / 'front' 近月
     mode: 'level',         // 計分模式：'level' 剩餘口數 / 'flow' 今日操作 / 'blend' 加權
@@ -88,6 +90,22 @@
   }
   // 分數是連續值的模式（圖上不畫階梯線、點畫小一點、數字要帶小數）
   function isAnalog() { return S.mode === 'levelc' || S.mode === 'blend'; }
+  /* 票名後面的權重標記，例如「外資台指期未平倉 ×2」。
+   * 「票」那一欄顯示的永遠是沒加權的原始票（±1 看得懂、±0.83 看不懂），
+   * 所以權重必須標在名字上，不然看到小計和票數對不起來會以為算錯了。
+   * 權重是 1 的時候不標，免得五個 ×1 把畫面塞滿。
+   * 加權模式兩組可能不同，就寫成「×2/×1」（水位/操作）。
+   */
+  function weightTag(key) {
+    var gs = weightGroups();
+    if (S.mode === 'blend') {
+      var a = weightOf('level', key), b = weightOf('flow', key);
+      if (a === 1 && b === 1) return '';
+      return ' ×' + fmtW(a) + '/' + fmtW(b);
+    }
+    var w = weightOf(gs[0], key);
+    return w === 1 ? '' : ' ×' + fmtW(w);
+  }
   function modeLabel() {
     for (var i = 0; i < MODES.length; i++) if (MODES[i].key === S.mode) return MODES[i].label;
     return S.mode;
@@ -321,6 +339,68 @@
     return true;
   }
 
+  /* 五票的權重。兩組：
+   *   level  給「剩餘口數」「剩餘口數·類比」，以及「加權」的水位半邊
+   *   flow   給「今日操作」，以及「加權」的操作半邊
+   *
+   * 和基準點／滿分口數不同，權重**不分十大的兩種口徑**——它講的是
+   * 「這一票有多重要」，和單位無關，切口徑不該讓重要性跟著變。
+   *
+   * 總分一律正規化回 −5~+5：加權和 ÷ 權重和 × 5。
+   * 不正規化的話權重和一變（五票各 1 是 5，外資期貨改 2 就是 6），
+   * y 軸、背景色塊、統計卡的「平均總分」全部要跟著動，而且和以前的截圖就比不起來了。
+   * 正規化之後「總分 −5」永遠是「全部滿分看空」，不管權重怎麼設。
+   */
+  /* 浮點殘渣歸零。
+   *
+   * 正規化（÷ 權重和 × 5）之後，數學上剛好抵銷的那些天會變成
+   * -2.22e-16 這種值而不是 0。那不只是顯示難看：0 和「負的一點點」在這份
+   * 程式裡是兩種待遇——背景色塊會畫成綠的、表格的字會變綠、
+   * 統計卡會把它算進「總分 < 0 的天數」。使用者看到的是「總分 0 卻標成看空」。
+   *
+   * 2026/12/03 那份資料就踩到了（11/16 那天五票剛好抵銷），
+   * 權重全是 1 的時候總分是整數，永遠不會發生，所以是加權帶進來的。
+   *
+   * 1e-9 遠大於任何可能的殘渣（量級是 1e-16），又遠小於任何真實分數差異
+   * （最小的也有 0.01 量級），所以不會把真的很接近 0 的分數誤殺。
+   */
+  function snap0(x) { return Math.abs(x) < 1e-9 ? 0 : x; }
+
+  function weightOf(grp, key) {
+    var w = S.w[grp][key];
+    return (typeof w === 'number' && isFinite(w) && w >= 0) ? w : 0;
+  }
+  function setWeight(grp, key, v) {
+    var n = Number(v);
+    if (!isFinite(n) || n < 0) return false;
+    var keep = S.w[grp][key];
+    S.w[grp][key] = n;
+    if (weightSum(grp) <= 0) { S.w[grp][key] = keep; return false; }  // 全 0 → 分母是 0
+    return true;
+  }
+  function weightSum(grp) {
+    var t = 0;
+    CHIP_FIELDS.forEach(function (f) { t += weightOf(grp, f.key); });
+    return t;
+  }
+  function sameWeights() {
+    var grps = ['level', 'flow'], i, j;
+    for (i = 0; i < grps.length; i++) {
+      for (j = 0; j < CHIP_FIELDS.length; j++) {
+        if (S.w[grps[i]][CHIP_FIELDS[j].key] !== W_DEFAULT[grps[i]][CHIP_FIELDS[j].key]) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  // 這個模式會用到哪幾組權重（決定畫面上要顯示哪幾欄）
+  function weightGroups() {
+    if (S.mode === 'flow') return ['flow'];
+    if (S.mode === 'blend') return ['level', 'flow'];
+    return ['level'];                      // level / levelc
+  }
+
   function setBase(key, v) {
     S.base[baseKey(key)] = Math.round(Number(v));
     // 調完之後重新問一次「這組基準對應到哪一天」，而不是直接標成自訂。
@@ -506,15 +586,47 @@
         // 中性點＝這一票的基準點，和剩餘口數模式完全同一個數字
         var sLv = madSigma(lw), sFl = madSigma(dw, 0);
         if (!(sLv > 0) || !(sFl > 0)) { ok = false; break; }
-        v.push(curve((x - b) / sLv) + curve(d / sFl));
+        // 水位半邊吃 level 那組權重、操作半邊吃 flow 那組，正規化在下面一起做
+        v.push(weightOf('level', f.key) * curve((x - b) / sLv) +
+               weightOf('flow', f.key) * curve(d / sFl));
       }
 
-      out[i] = ok ? {
-        votes: v,
-        fut: v[0] + v[1] + v[2],
-        opt: v[3] + v[4],
-        total: v[0] + v[1] + v[2] + v[3] + v[4]
-      } : null;
+      /* 加權 + 正規化。
+       *
+       * scaled[j] 是「這一票對總分的實際貢獻」：票 × 權重 ÷ 權重和 × 5。
+       * 小計與總分都從 scaled 加出來，所以 期貨小計 + 選擇權小計 === 總分
+       * 永遠成立（先各自加完再正規化的話會差一點點，那種誤差最難查）。
+       *
+       * votes 留的是**沒有加權的原始票**。畫面上「票」那一欄要顯示原始值——
+       * ±1 看得懂，±0.83 看不懂；權重改標在票名後面（×2）。
+       */
+      if (ok) {
+        var denom = (S.mode === 'blend')
+          // 加權模式每票的上限是 (水位權重 + 操作權重) / 2，因為兩個半邊各封在 ±0.5
+          ? CHIP_FIELDS.reduce(function (t, ff) {
+              return t + (weightOf('level', ff.key) + weightOf('flow', ff.key)) / 2;
+            }, 0)
+          : weightSum(weightGroups()[0]);
+        if (!(denom > 0)) { out[i] = null; continue; }
+
+        var scaled = v.map(function (val, j) {
+          var key = CHIP_FIELDS[j].key;
+          var w = (S.mode === 'blend')
+            ? (weightOf('level', key) + weightOf('flow', key)) / 2
+            : weightOf(weightGroups()[0], key);
+          // 加權模式的 val 已經是「水位×權重 + 操作×權重」，這裡只做正規化
+          return (S.mode === 'blend' ? val : val * w) / denom * 5;
+        });
+        out[i] = {
+          votes: v,
+          scaled: scaled.map(snap0),
+          fut: snap0(scaled[0] + scaled[1] + scaled[2]),
+          opt: snap0(scaled[3] + scaled[4]),
+          total: snap0(scaled[0] + scaled[1] + scaled[2] + scaled[3] + scaled[4])
+        };
+      } else {
+        out[i] = null;
+      }
     }
     return out;
   }
@@ -522,11 +634,11 @@
     return scoreHistory().slice(S.startIdx);
   }
   // 用另一組設定算一遍（統計卡要比「你調過的」和「預設」差幾天）
-  function scoreWithSettings(base, full) {
-    var kb = S.base, kf = S.full, kFrom = S.baseFrom;
-    S.base = base; S.full = full;
+  function scoreWithSettings(base, full, w) {
+    var kb = S.base, kf = S.full, kw = S.w, kFrom = S.baseFrom;
+    S.base = base; S.full = full; S.w = w;
     try { return scoreAll(); }
-    finally { S.base = kb; S.full = kf; S.baseFrom = kFrom; }
+    finally { S.base = kb; S.full = kf; S.w = kw; S.baseFrom = kFrom; }
   }
 
   // 取一個「好看的」刻度間距：1/1.5/2/2.5/3/4/5/6/8 ×10^k 之中，>= x 的最小值
@@ -955,6 +1067,31 @@
       fbox.appendChild(flab); fbox.appendChild(fnum);
       row.appendChild(fbox);
 
+      // 權重。兩組各一個輸入框，哪一組要顯示由模式決定（見 syncBaseControls）。
+      [['level', '水位'], ['flow', '操作']].forEach(function (g) {
+        var wbox = document.createElement('span');
+        wbox.className = 'base-w base-w-' + g[0];
+        var wlab = document.createElement('span');
+        wlab.className = 'base-w-label'; wlab.textContent = g[1] + '權重';
+        var wnum = document.createElement('input');
+        wnum.type = 'number'; wnum.className = 'base-wnum';
+        wnum.min = 0; wnum.max = 9; wnum.step = 0.5;
+        wnum.dataset.grp = g[0];
+        wnum.setAttribute('aria-label', f.label + ' 的' + g[1] + '權重');
+        wnum.oninput = function () {
+          if (wnum.value === '') return;          // 清空了讓他慢慢打，不要搶著改
+          if (!setWeight(g[0], f.key, wnum.value)) {
+            // 被擋下來了（會讓權重和變 0，那是分母）。一定要同步回去，
+            // 不然 S.w 已經還原、輸入框卻還停在 0，畫面在說謊。
+            syncBaseControls();
+            return;
+          }
+          syncBaseControls(); render();
+        };
+        wbox.appendChild(wlab); wbox.appendChild(wnum);
+        row.appendChild(wbox);
+      });
+
       var now = document.createElement('span');
       now.className = 'base-now';
       row.appendChild(now);
@@ -994,6 +1131,10 @@
         S.base[k] = BASE_DEFAULT[k];
         S.full[k] = FULL_DEFAULT[k];
       });
+      ['level', 'flow'].forEach(function (g) {
+        S.w[g] = {};
+        CHIP_FIELDS.forEach(function (f) { S.w[g][f.key] = W_DEFAULT[g][f.key]; });
+      });
       S.baseFrom = BASE_DATE;
       syncBaseControls(); render();
     };
@@ -1023,6 +1164,11 @@
       fnum.step = Math.max(1, r.step);
       if (Number(fnum.value) !== fv) fnum.value = fv;
 
+      Array.prototype.forEach.call(row.querySelectorAll('.base-wnum'), function (wn) {
+        var wv = weightOf(wn.dataset.grp, key);
+        if (Number(wn.value) !== wv) wn.value = wv;
+      });
+
       var now = row.querySelector('.base-now');
       if (!last) { now.textContent = ''; return; }
       var d = devOf(last, key);
@@ -1034,19 +1180,24 @@
             fmtScore(Math.tanh(d / fv * FULL_K)) + ' 分</b>'
           : '');
     });
-    el('baseRows').classList.toggle('show-full', S.mode === 'levelc');
+    var rowsBox = el('baseRows');
+    rowsBox.classList.toggle('show-full', S.mode === 'levelc');
+    rowsBox.classList.toggle('show-wl', weightGroups().indexOf('level') >= 0);
+    rowsBox.classList.toggle('show-wf', weightGroups().indexOf('flow') >= 0);
 
     // 標題要跟著模式走：類比模式下「投 +1 / −1 的分界」是錯的說法
     // 標題要跟著模式走：類比模式下「投 +1 / −1 的分界」是錯的說法，
     // 今日操作模式根本不看水位（基準只剩下決定副圖畫在哪裡）
-    var BASE_ROLE = { level: '（投 +1 / −1 的分界）', levelc: '（分數的零點）',
-                      blend: '（水位分的中性點）',
-                      flow: '（今日操作模式不看水位，基準只影響副圖）' };
-    el('baseBlockLabel').textContent = '五票的基準點' + (BASE_ROLE[S.mode] || '');
+    var BASE_ROLE = { level: '基準點是投 +1 / −1 的分界', levelc: '基準點是分數的零點',
+                      blend: '基準點是水位分的中性點',
+                      flow: '今日操作模式不看水位，基準點只影響副圖' };
+    el('baseBlockLabel').textContent =
+      '五票設定（基準點、' + (S.mode === 'levelc' ? '滿分口數、' : '') + '權重）' +
+      '　' + (BASE_ROLE[S.mode] || '');
 
     var sel = el('baseDateSel');
     sel.value = S.baseFrom || '';
-    var same = sameBase(S.base, BASE_DEFAULT) && sameFull();
+    var same = sameBase(S.base, BASE_DEFAULT) && sameFull() && sameWeights();
     el('baseNote').innerHTML = (S.baseFrom
       ? '基準＝<b>' + S.baseFrom + '</b> 那天的剩餘口數' +
         (same ? '（就是預設值）' : '') + '。副圖畫的是每天離這組基準多少口，' +
@@ -1056,8 +1207,29 @@
       (S.mode === 'levelc'
         ? '　<b>滿分口數</b>＝偏離多少口算 0.90 分（預設是全部歷史 |偏離| 的第 ' +
           FULL_QUANTILE + ' 百分位），再遠會繼續逼近 1 但不封頂。'
-        : '');
+        : '') +
+      '　<b>權重</b>' + weightNote();
   }
+  /* 權重那一句說明。要講清楚兩件事，因為兩件都不直覺：
+   *   1. 總分有正規化，所以權重和不是 5 也沒關係，軸永遠是 −5~+5；
+   *   2. 哪一組權重在這個模式有效（加權模式兩組都有效，一組管一個半邊）。
+   */
+  function weightNote() {
+    var gs = weightGroups();
+    var txt;
+    if (S.mode === 'blend') {
+      txt = '：水位權重管水位半邊、操作權重管操作半邊（水位和 ' +
+            fmtW(weightSum('level')) + '、操作和 ' + fmtW(weightSum('flow')) + '）';
+    } else {
+      txt = '（' + (gs[0] === 'flow' ? '操作' : '水位') + '組，和 ' +
+            fmtW(weightSum(gs[0])) + '）';
+    }
+    return txt + '。總分會除以權重和再乘 5，所以軸永遠是 −5~+5，' +
+           '改權重不會讓圖跳掉。權重設 0 ＝ 那一票不計分（但一組裡至少要有一票不是 0，' +
+           '否則分母會是 0，輸入框會自己跳回去）。';
+  }
+  function fmtW(v) { return Number.isInteger(v) ? String(v) : v.toFixed(1); }
+
   function sameBase(a, b) {
     for (var i = 0; i < CHIP_COLS.length; i++) {
       if (a[CHIP_COLS[i]] !== b[CHIP_COLS[i]]) return false;
@@ -1082,10 +1254,10 @@
      *
      * 三種模式都適用：基準點現在同時是剩餘口數模式的分界和加權模式的中性點。
      */
-    var atDefault = sameBase(S.base, BASE_DEFAULT) && sameFull();
+    var atDefault = sameBase(S.base, BASE_DEFAULT) && sameFull() && sameWeights();
     var diff = [];
     if (!atDefault) {
-      var a = sc, b = scoreWithSettings(BASE_DEFAULT, FULL_DEFAULT);
+      var a = sc, b = scoreWithSettings(BASE_DEFAULT, FULL_DEFAULT, W_DEFAULT);
       for (var i = 0; i < a.length; i++) {
         if (a[i] && b[i] && a[i].total !== b[i].total) diff.push(S.dates[i]);
       }
@@ -1119,8 +1291,8 @@
       : '';
     if (atDefault) {
       el('baseDiffNote').innerHTML =
-        '基準' + (S.mode === 'levelc' ? '與滿分口數' : '') +
-        '都是預設的那一組（' + BASE_DATE + '），所以沒有對照可比。' +
+        '目前的設定（基準、權重' + (S.mode === 'levelc' ? '、滿分口數' : '') +
+        '）就是預設的那一組（基準 ' + BASE_DATE + '），所以沒有對照可比。' +
         '調過之後這裡會告訴你和預設差幾天。' + warm;
       return;
     }
@@ -1403,7 +1575,8 @@
       var dv = devOf(c, f.key);
       h += '<tr>' +
         '<td style="padding:1px 8px 1px 0"><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:' +
-          f.color + ';margin-right:6px"></span>' + f.label + '</td>' +
+          f.color + ';margin-right:6px"></span>' + f.label +
+          '<span style="color:#a09e97">' + weightTag(f.key) + '</span></td>' +
         '<td style="padding:1px 8px 1px 0;text-align:right;font-variant-numeric:tabular-nums">' + fmt(c[f.key]) + '</td>' +
         '<td style="padding:1px 8px 1px 0;text-align:right;font-variant-numeric:tabular-nums;font-weight:600;color:' +
           (dv === null ? '#a09e97' : dv > 0 ? UP : dv < 0 ? DOWN : '#52514e') + '">' + fmtDelta(dv) + '</td>' +
@@ -1461,7 +1634,7 @@
              '<th rowspan="2">收盤</th><th rowspan="2">漲跌幅</th>' +
              '<th rowspan="2">MA' + MA_PERIOD + '</th><th rowspan="2">乖離率</th>';
     CHIP_FIELDS.forEach(function (f) {
-      h1 += '<th class="grp" colspan="3">' + f.short +
+      h1 += '<th class="grp" colspan="3">' + f.short + weightTag(f.key) +
             '<span class="th-base">基準 ' + fmt(baseOf(f.key)) + '</span></th>';
     });
     h1 += '<th class="sep" rowspan="2">期貨小計</th><th rowspan="2">選擇權小計</th><th rowspan="2">總分</th></tr>';
@@ -1594,10 +1767,20 @@
     if (!site.fullScales) {
       throw new Error('site.json 少了 fullScales：跑一次 python3 build_site.py');
     }
+    if (!site.weights || !site.weights.level || !site.weights.flow) {
+      throw new Error('site.json 少了 weights：跑一次 python3 build_site.py');
+    }
     BASE_DATE = site.baselineDate;
     BASE_DEFAULT = site.baselines;
     FULL_DEFAULT = site.fullScales;
     if (site.fullScaleQuantile) FULL_QUANTILE = site.fullScaleQuantile;
+    ['level', 'flow'].forEach(function (g) {
+      W_DEFAULT[g] = {}; S.w[g] = {};
+      CHIP_FIELDS.forEach(function (f) {
+        W_DEFAULT[g][f.key] = site.weights[g][f.key];
+        S.w[g][f.key] = site.weights[g][f.key];
+      });
+    });
     CHIP_COLS.forEach(function (k) {
       S.base[k] = BASE_DEFAULT[k];
       S.full[k] = FULL_DEFAULT[k];

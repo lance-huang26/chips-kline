@@ -233,7 +233,7 @@ td.delta.neg{color:var(--down)}
 }
 .chk-group label.chk-margin .swatch.dashed{color:#8a6d1f}
 
-/* 五票基準點的兩個設定介面 ------------------------------------------------ */
+/* 五票設定（基準點／滿分口數／權重）------------------------------------- */
 /* 介面二：日期選單。擺在滑桿上面，因為它才是常用的那一個。 */
 .base-date-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px}
 .base-date-row label{font-size:12.5px;color:#52514e}
@@ -241,13 +241,20 @@ td.delta.neg{color:var(--down)}
   font:inherit;font-size:12.5px;padding:3px 6px;
   border:1px solid #d8d8d3;border-radius:4px;background:#fff;color:#0b0b0b;
 }
-/* 介面一：五票各自一列（色塊＋名稱＋滑桿＋數字＋快捷＋現值）。
+
+/* 介面一：五票各自一列。
    用 grid 而不是 flex：只有第 1 票有快捷按鈕，flex 會讓那一列的後面全部位移，
-   五列的數字框和「最新／偏離」就對不齊了。空的快捷格照樣佔位。 */
+   五列的數字框就對不齊了。空的快捷格照樣佔位。
+
+   後面幾欄（滿分口數、水位權重、操作權重）是跟著模式顯示的，用 display:none
+   收起來。五列收的是同一批，所以收完照樣對齊——欄數宣告得比實際多沒有關係。 */
 .base-rows{margin-top:6px;display:flex;flex-direction:column;gap:4px}
 .base-row{
   display:grid;align-items:center;column-gap:8px;
-  grid-template-columns:168px minmax(110px,1fr) 92px 12px 170px minmax(0,1fr);
+  /* 滑桿給固定寬度，不要用 1fr：1fr 會去吸收後面「最新／偏離」那格的寬度差，
+     而那格的文字長度每一列都不一樣，結果就是五列的數字框對不齊（差個十幾 px，
+     看起來像沒對準但又說不出哪裡怪）。最後那個 1fr 才是用來吃掉剩餘空間的。 */
+  grid-template-columns:168px 200px 92px 12px 170px auto auto auto minmax(0,1fr);
 }
 .base-name{display:flex;align-items:center;gap:6px;min-width:0}
 .base-name .swatch{width:11px;height:11px;border-radius:2px;display:inline-block;flex:none}
@@ -262,14 +269,34 @@ td.delta.neg{color:var(--down)}
 }
 .base-now{font-size:11.5px;color:#807e78;white-space:nowrap;font-variant-numeric:tabular-nums}
 .base-now b{font-weight:600}
+
+/* 滿分口數：只有「剩餘口數·類比」用得到 */
+.base-full{display:none;align-items:center;gap:5px;white-space:nowrap}
+.base-rows.show-full .base-full{display:flex}
+.base-full-label{font-size:11.5px;color:#807e78}
+.base-fullnum{
+  width:76px;font:inherit;font-size:12.5px;padding:2px 5px;text-align:right;
+  border:1px solid #d8d8d3;border-radius:4px;background:#fff;color:#0b0b0b;
+}
+
+/* 權重：水位組給剩餘口數／類比，操作組給今日操作，加權模式兩組都顯示 */
+.base-w{display:none;align-items:center;gap:5px;white-space:nowrap}
+.base-rows.show-wl .base-w-level{display:flex}
+.base-rows.show-wf .base-w-flow{display:flex}
+.base-w-label{font-size:11.5px;color:#807e78}
+.base-wnum{
+  width:56px;font:inherit;font-size:12.5px;padding:2px 5px;text-align:right;
+  border:1px solid #d8d8d3;border-radius:4px;background:#fff;color:#0b0b0b;
+}
+
 /* 表頭上的「基準 X」：小一號、換行擺在票名下面 */
 .th-base{display:block;font-weight:400;font-size:10px;color:#a09e97;margin-top:1px}
 
-/* 窄畫面：一列拆成兩行——名稱＋數字一行，滑桿與現值各一行 */
-@media (max-width:760px){
+/* 窄畫面：一列拆成幾行，不要硬塞成一排 */
+@media (max-width:860px){
   .base-row{
     grid-template-columns:1fr auto 12px;
-    grid-template-areas:'name num unit' 'rng rng rng' 'pre now now';
+    grid-template-areas:'name num unit' 'rng rng rng' 'extra extra extra' 'pre now now';
     row-gap:3px;padding-bottom:4px;border-bottom:1px dashed #ececE8;
   }
   .base-name{grid-area:name}
@@ -278,23 +305,9 @@ td.delta.neg{color:var(--down)}
   .base-row .unit{grid-area:unit}
   .base-presets{grid-area:pre}
   .base-now{grid-area:now;text-align:right}
-}
-
-/* 「滿分口數」：只有剩餘口數·類比模式用得到，其他模式整欄收起來 */
-.base-full{display:none;align-items:center;gap:5px;white-space:nowrap}
-.base-rows.show-full .base-full{display:flex}
-.base-full-label{font-size:11.5px;color:#807e78}
-.base-fullnum{
-  width:76px;font:inherit;font-size:12.5px;padding:2px 5px;text-align:right;
-  border:1px solid #d8d8d3;border-radius:4px;background:#fff;color:#0b0b0b;
-}
-.base-rows.show-full .base-row{
-  grid-template-columns:168px minmax(90px,1fr) 92px 12px 170px auto minmax(0,1fr);
-}
-@media (max-width:760px){
-  .base-rows.show-full .base-row{
-    grid-template-columns:1fr auto 12px;
-    grid-template-areas:'name num unit' 'rng rng rng' 'full full full' 'pre now now';
-  }
-  .base-full{grid-area:full;justify-content:flex-start}
+  /* 滿分與兩組權重擠在同一行，由 flex 自己排 */
+  .base-full,.base-w{grid-area:extra}
+  .base-rows.show-full .base-full,
+  .base-rows.show-wl .base-w-level,
+  .base-rows.show-wf .base-w-flow{display:inline-flex;margin-right:10px}
 }

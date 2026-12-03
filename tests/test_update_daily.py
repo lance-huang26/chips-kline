@@ -617,6 +617,17 @@ check(all(isinstance(v, int) and v > 0 for v in _fs.values()),
       "fullScales 每一個都要是正整數，實得 %s" % _fs)
 _q = _site.get("fullScaleQuantile")
 check(_q == 90, "fullScaleQuantile 應該是 config 的 90，實得 %r" % _q)
+
+# 五票權重：兩組、各五個、和不能是 0（那是正規化的分母）
+_wv = _site.get("weights") or {}
+check(set(_wv) == {"level", "flow"}, "weights 要有 level 與 flow 兩組，實得 %s" % sorted(_wv))
+_vote_keys = ["foreign_fut", "top10_trader", "top10_specific", "foreign_opt", "dealer_opt"]
+for _g in ("level", "flow"):
+    check(set(_wv.get(_g, {})) == set(_vote_keys),
+          "weights.%s 的欄位不對：%s" % (_g, sorted(_wv.get(_g, {}))))
+    check(sum(_wv.get(_g, {}).values()) > 0, "weights.%s 的和不能是 0" % _g)
+check(_wv.get("level", {}).get("foreign_fut") == 2,
+      "config 的水位權重第 1 票應該是 2，實得 %r" % _wv.get("level", {}).get("foreign_fut"))
 print("  site.json：維持率是 {date, ratio} 陣列（天數可以和籌碼不同，前端照日期對齊）；"
       "五票基準點是 baselineDate 那一列的七個欄位")
 
@@ -672,6 +683,80 @@ _raw15["fullScaleQuantile"] = 90
 with open(cfg_path, "w", encoding="utf-8") as _f:
     json.dump(_raw15, _f, ensure_ascii=False)
 print("  滿分口數：fullScaleQuantile 超出 0~100 時 build_site 直接失敗")
+
+# 16) 權重設壞時也要直接失敗。權重和是正規化的分母，全 0 會讓整個模式變 NaN，
+#     而畫面上只會看到一片空白——沒有人會想到是 config 寫壞了。
+_BAD_W = [
+    ({"flow": {k: 1 for k in _vote_keys}}, "少了 level 那一組"),
+    ({"level": {k: 1 for k in _vote_keys},
+      "flow": {k: 1 for k in _vote_keys if k != "dealer_opt"}}, "flow 少一欄"),
+    ({"level": {k: 0 for k in _vote_keys},
+      "flow": {k: 1 for k in _vote_keys}}, "level 全是 0"),
+    ({"level": dict({k: 1 for k in _vote_keys}, foreign_fut=-1),
+      "flow": {k: 1 for k in _vote_keys}}, "有負數"),
+    ({"level": dict({k: 1 for k in _vote_keys}, 莫名其妙=1),
+      "flow": {k: 1 for k in _vote_keys}}, "有不認得的欄位"),
+]
+for _bw, _why in _BAD_W:
+    with open(cfg_path, encoding="utf-8") as _f:
+        _raw16 = json.load(_f)
+    _raw16["weights"] = _bw
+    with open(cfg_path, "w", encoding="utf-8") as _f:
+        json.dump(_raw16, _f, ensure_ascii=False)
+    try:
+        with _ctx.redirect_stdout(_io2.StringIO()), _ctx.redirect_stderr(_io2.StringIO()):
+            build_site.build(quiet=True)
+        check(False, "weights %s 時 build_site 應該失敗，卻正常跑完" % _why)
+    except SystemExit as e:
+        check("weights" in str(e), "weights %s 的錯誤訊息應該指名是 weights，實得 %r"
+                                   % (_why, str(e)))
+    except Exception as e:                                        # noqa: BLE001
+        check(False, "weights %s 應該是 SystemExit，實得 %s：%s"
+                     % (_why, type(e).__name__, e))
+print("  五票權重：缺組、缺欄、全 0、負數、多餘欄位，build_site 都直接失敗")
+
+# 17) site.json / site.js 要原子寫入。
+#     原本是直接 open(path, "w")，那會先把舊檔清成 0 再開始寫；中途失敗
+#     （磁碟滿了、Ctrl-C）就留下一個寫到一半的 site.json，網頁打開是空白，
+#     而原本好好的那份已經沒了。2026/12 真的踩到磁碟滿，只是剛好是 open()
+#     自己失敗才逃過一劫。這一條釘住「失敗時舊檔一個位元組都不准動」。
+_site_path = os.path.join(proj, "data", "site.json")
+_before17 = open(_site_path, encoding="utf-8").read()
+
+
+def _boom17(f):
+    f.write('{"寫到一半":')
+    raise OSError(28, "No space left on device")
+
+
+try:
+    build_site._write_atomic(_site_path, _boom17)
+    check(False, "寫入失敗時 _write_atomic 應該要丟 SystemExit")
+except SystemExit as e:
+    check("磁碟空間" in str(e), "ENOSPC 的訊息要講人話，實得 %r" % str(e))
+except Exception as e:                                            # noqa: BLE001
+    check(False, "ENOSPC 應該被包成 SystemExit，實得 %s：%s" % (type(e).__name__, e))
+check(open(_site_path, encoding="utf-8").read() == _before17,
+      "寫入失敗之後 site.json 被改掉了——原子寫入沒生效")
+check(not [n for n in os.listdir(os.path.dirname(_site_path)) if n.endswith(".tmp")],
+      "寫入失敗之後留下了暫存檔")
+
+
+# 非 ENOSPC 的錯誤要原樣往上丟，不可以偽裝成磁碟滿
+def _boom17b(f):
+    raise ValueError("別的錯")
+
+
+try:
+    build_site._write_atomic(_site_path, _boom17b)
+    check(False, "_write_atomic 應該把非 ENOSPC 的例外原樣丟出來")
+except SystemExit:
+    check(False, "非 ENOSPC 的錯誤被誤報成磁碟空間不足")
+except ValueError:
+    pass
+check(open(_site_path, encoding="utf-8").read() == _before17,
+      "非 ENOSPC 失敗之後 site.json 也不該被動到")
+print("  原子寫入：site.json 寫到一半失敗時舊檔完好、不留暫存檔、ENOSPC 有人話訊息")
 
 shutil.rmtree(work, ignore_errors=True)
 

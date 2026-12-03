@@ -36,6 +36,22 @@
     ]
   },
   "fullScaleQuantile": 90,
+  "weights": {
+    "level": {
+      "foreign_fut": 2,
+      "top10_trader": 1,
+      "top10_specific": 1,
+      "foreign_opt": 1,
+      "dealer_opt": 1
+    },
+    "flow": {
+      "foreign_fut": 2,
+      "top10_trader": 1,
+      "top10_specific": 1,
+      "foreign_opt": 1,
+      "dealer_opt": 1
+    }
+  },
   "defaultWindow": 60,
   "windowOptions": [
     20,

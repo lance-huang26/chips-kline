@@ -43,6 +43,23 @@ else:
 
 # 五票各自的基準點。site.json 帶的那一組是 config.json 的 baselineDate 解析出來的。
 # Python 端自己從 chips.csv 再算一次，確認 build_site 沒有把日期挑錯。
+def _snap0(x):
+    return 0.0 if abs(x) < 1e-9 else x
+
+
+def _same_series(a, b, tol=1e-9):
+    """浮點數列比對。tanh 的尾數在 JS 和 Python 之間差到 1e-16 是正常的，
+    加權正規化（÷6×5）也會留下除不盡的尾數，拿 == 去比只會驗到兩邊的
+    libm 和除法順序一不一樣。"""
+    if len(a) != len(b):
+        return [("len", len(a), len(b))]
+    return [(i, x, y) for i, (x, y) in enumerate(zip(a, b))
+            if (x is None) != (y is None) or (x is not None and abs(x - y) > tol)][:3]
+
+
+# 五票的欄位名。這份清單在好幾節都要用，所以放在最前面。
+KEYS = ["foreign_fut", "top10_trader", "top10_specific", "foreign_opt", "dealer_opt"]
+
 BASE_DATE = prices["baselineDate"]
 BASE_COLS = ["foreign_fut", "top10_trader", "top10_specific",
              "top10_trader_front", "top10_specific_front",
@@ -106,7 +123,40 @@ def sgn(x):
     return 1 if x > 0 else (-1 if x < 0 else 0)
 
 
-def score(c, base=None):
+# 五票的權重。兩組：level 給剩餘口數／類比（以及加權的水位半邊），
+# flow 給今日操作（以及加權的操作半邊）。權重不分十大的兩種口徑。
+WEIGHTS = prices["weights"]
+for _g in ("level", "flow"):
+    if sorted(WEIGHTS[_g]) != sorted(KEYS):
+        print("❌ site.json 的 weights.%s 欄位不對：%s" % (_g, sorted(WEIGHTS[_g])))
+        sys.exit(1)
+    if sum(WEIGHTS[_g].values()) <= 0:
+        print("❌ weights.%s 的和是 0，那是分母" % _g)
+        sys.exit(1)
+print("Python 端：水位權重 %s（和 %g）／操作權重 %s（和 %g）"
+      % ([WEIGHTS["level"][k] for k in KEYS], sum(WEIGHTS["level"].values()),
+         [WEIGHTS["flow"][k] for k in KEYS], sum(WEIGHTS["flow"].values())))
+
+
+def weigh(v, grp, w=None):
+    """原始五票 → (每票貢獻, 期貨小計, 選擇權小計, 總分)。
+
+    總分正規化回 −5~+5：加權和 ÷ 權重和 × 5。小計也是從同一份貢獻加出來的，
+    所以 期貨小計 + 選擇權小計 === 總分 一定成立。
+    """
+    w = WEIGHTS if w is None else w
+    ws = [w[grp][k] for k in KEYS]
+    denom = sum(ws)
+    sc = [v[i] * ws[i] / denom * 5 for i in range(5)]
+    # 殘渣歸零。這不是為了和 app.js 對答案，是規格的一部分：
+    # 正規化之後數學上剛好抵銷的日子會變成 -2.22e-16，而 0 和「負的一點點」
+    # 在畫面上是兩種待遇（背景色、字色、統計卡的正負天數）。
+    # 門檻 1e-9 遠大於殘渣（1e-16）又遠小於真實差異（1e-2）。
+    return ([_snap0(x) for x in sc], _snap0(sc[0] + sc[1] + sc[2]),
+            _snap0(sc[3] + sc[4]), _snap0(sum(sc)))
+
+
+def score(c, base=None, w=None):
     """剩餘口數模式：每一票看離自己的基準多遠，上面 +1、下面 -1、相等 0。"""
     b = BASE if base is None else base
     v = [sgn(c["foreign_fut"] - b["foreign_fut"]),
@@ -114,7 +164,8 @@ def score(c, base=None):
          sgn(c["top10_specific"] - b["top10_specific"]),
          sgn(c["foreign_opt"] - b["foreign_opt"]),
          sgn(c["dealer_opt"] - b["dealer_opt"])]
-    return v, v[0] + v[1] + v[2], v[3] + v[4], sum(v)
+    _, fut, opt, tot = weigh(v, "level", w)
+    return v, fut, opt, tot
 
 
 exp = [score(c) for c in chips]
@@ -133,7 +184,6 @@ print("Python 端：基準日 %s 的五票全部是 0（定義上的不變量）
 
 # ---------- 1c. Python 端獨立重算三種計分模式 ----------
 # 這裡刻意用和 app.js 不同的寫法（不共用任何程式碼），才驗得出東西。
-KEYS = ["foreign_fut", "top10_trader", "top10_specific", "foreign_opt", "dealer_opt"]
 
 
 def _median(a):
@@ -161,7 +211,7 @@ def _curve(u, name, k):
     return math.tanh(u / k) * 0.5
 
 
-def score_modes(series, mode, base, window, curve_name, curve_k, full=None):
+def score_modes(series, mode, base, window, curve_name, curve_k, full=None, w=None):
     """series 是 [{key: value}] 的全部歷史；回傳每天的 total（算不出來給 None）。"""
     out = []
     for i, row in enumerate(series):
@@ -196,9 +246,24 @@ def score_modes(series, mode, base, window, curve_name, curve_k, full=None):
             if not (s_lv > 0 and s_fl > 0):
                 ok = False
                 break
-            votes.append(_curve((x - b) / s_lv, curve_name, curve_k)
-                         + _curve(d / s_fl, curve_name, curve_k))
-        out.append(sum(votes) if ok else None)
+            # 水位半邊吃 level 權重、操作半邊吃 flow 權重
+            wl = (WEIGHTS if w is None else w)["level"][key]
+            wf = (WEIGHTS if w is None else w)["flow"][key]
+            votes.append(wl * _curve((x - b) / s_lv, curve_name, curve_k)
+                         + wf * _curve(d / s_fl, curve_name, curve_k))
+        if not ok:
+            out.append(None)
+            continue
+        ww = WEIGHTS if w is None else w
+        if mode == "blend":
+            # 每票的上限是 (水位權重 + 操作權重) / 2（兩個半邊各封在 ±0.5）
+            denom = sum((ww["level"][k] + ww["flow"][k]) / 2.0 for k in KEYS)
+            out.append(_snap0(sum(votes) / denom * 5))
+        else:
+            grp = "flow" if mode == "flow" else "level"
+            denom = sum(ww[grp][k] for k in KEYS)
+            out.append(_snap0(
+                sum(votes[i] * ww[grp][KEYS[i]] for i in range(5)) / denom * 5))
     return out
 
 # 把第 1 票的基準往上挪 2,000 口，當成「使用者手動調過」的那一組，
@@ -240,6 +305,25 @@ for c, d, b in sorted(_hot, key=lambda x: (x[0], x[1])):
 # ---------- 2. 瀏覽器端 ----------
 from playwright.sync_api import sync_playwright
 
+# Chromium 的路徑不要寫死：這個環境每隔一陣子會換一版（chromium-1194 → 1243），
+# 寫死的話某天整個前端測試會以「找不到執行檔」收場，而那和程式對不對完全無關。
+def _find_chrome():
+    import glob as _g
+    # 目錄名會變（chromium-1194 → 1243）、裡面那層也會變（chrome-linux → chrome-linux64），
+    # 所以兩段都用萬用字元，不要押任何一段
+    for pat in ("/opt/pw-browsers/chromium-*/chrome-linux*/chrome",
+                "/opt/pw-browsers/chromium_headless_shell-*/chrome-linux*/headless_shell"):
+        hits = sorted(_g.glob(pat))
+        if hits:
+            return hits[-1]
+    return None
+
+
+CHROME = _find_chrome()
+if not CHROME:
+    print("❌ 找不到 Chromium（找過 /opt/pw-browsers/chromium-*），無法跑前端測試")
+    sys.exit(1)
+
 # ECharts 用 stub 取代（離線環境沒有 CDN）。幾何相關的 API 也要給，
 # 不然 app.js 綁 zrender 的 click 時會直接丟例外。
 # convertFromPixel 故意回傳 offsetX 本身，所以測試裡「點第 N 天」就是傳 offsetX=N。
@@ -265,7 +349,7 @@ WIN_ALL_JS = """() => { const b = [...document.querySelectorAll('#winSeg button'
 
 errors = []
 with sync_playwright() as pw:
-    b = pw.chromium.launch(executable_path="/opt/pw-browsers/chromium-1194/chrome-linux/chrome",
+    b = pw.chromium.launch(executable_path=CHROME,
                            args=["--no-sandbox", "--allow-file-access-from-files"])
     pg = b.new_page()
     pg.on("pageerror", lambda e: errors.append("pageerror: %s" % e))
@@ -307,7 +391,13 @@ with sync_playwright() as pw:
             rows: [...document.querySelectorAll('#baseRows .base-row')].map(r => {
               const rng = r.querySelector('.base-range'), n = r.querySelector('.base-num');
               const fn = r.querySelector('.base-fullnum');
+              const wn = {}, wshown = {};
+              r.querySelectorAll('.base-wnum').forEach(x => {
+                wn[x.dataset.grp] = Number(x.value);
+                wshown[x.dataset.grp] = x.closest('.base-w').offsetParent !== null;
+              });
               return { key: r.dataset.key,
+                       w: wn, wShown: wshown,
                        label: r.querySelector('.base-label').textContent,
                        range: Number(rng.value), num: Number(n.value),
                        full: Number(fn.value),
@@ -330,6 +420,28 @@ with sync_playwright() as pw:
         pg.evaluate("""(k) => { const b = [...document.querySelectorAll('#modeSeg button')]
                                 .find(x => x.dataset.mode === k); if (b) b.click(); }""", m)
         pg.wait_for_timeout(150)
+
+    def set_weight(grp, key, v):
+        pg.evaluate(
+            """([g, k, v]) => {
+                 const row = [...document.querySelectorAll('#baseRows .base-row')]
+                               .find(r => r.dataset.key === k);
+                 const n = [...row.querySelectorAll('.base-wnum')]
+                             .find(x => x.dataset.grp === g);
+                 n.value = String(v);
+                 n.dispatchEvent(new Event('input', {bubbles: true}));
+               }""", [grp, key, v])
+        pg.wait_for_timeout(150)
+
+    def head_text():
+        return pg.eval_on_selector("#dataTable thead", "e => e.textContent")
+
+    def totals():
+        return pg.evaluate(
+            """() => { const o = window.__OPTS__[window.__OPTS__.length-1];
+                       const s = o.series.find(x => x.name === '五票總分');
+                       return { data: s ? s.data : null,
+                                axis: [o.yAxis[1].min, o.yAxis[1].max] }; }""")
 
     def set_full(key, v):
         pg.evaluate(
@@ -394,6 +506,26 @@ with sync_playwright() as pw:
     pg.eval_on_selector("#baseReset", "e => e.click()")
     pg.wait_for_timeout(150)
     base_ui_state["levelc_reset"] = base_ui()
+
+    # ---------- 五票權重 ----------
+    wt = {}
+    for _m in ("level", "levelc", "flow", "blend"):
+        set_mode(_m)
+        wt[_m] = {"ui": base_ui(), "tot": totals(), "head": head_text()}
+    # 把第 1 票的水位權重改成 1（預設是 2）→ 剩餘口數模式應該退回「五票等權」
+    set_mode("level")
+    set_weight("level", "foreign_fut", 1)
+    wt["level_w1"] = {"ui": base_ui(), "tot": totals(), "head": head_text()}
+    # 再把它設成 0 → 那一票完全不計分，其餘四票重新分配
+    set_weight("level", "foreign_fut", 0)
+    wt["level_w0"] = {"ui": base_ui(), "tot": totals(), "head": head_text()}
+    # 把剩下四票也全設成 0 → 權重和會是 0，必須被擋下來（分母不能是 0）
+    for _k in ("top10_trader", "top10_specific", "foreign_opt", "dealer_opt"):
+        set_weight("level", _k, 0)
+    wt["level_allzero"] = {"ui": base_ui(), "tot": totals()}
+    pg.eval_on_selector("#baseReset", "e => e.click()")
+    pg.wait_for_timeout(150)
+    wt["after_reset"] = {"ui": base_ui(), "tot": totals()}
     set_mode("level")
 
     # 表單元件在「深色系統主題」下的可讀性（白字白底 bug 的回歸測試）
@@ -899,20 +1031,29 @@ for case in ("default", "alt"):
             gvote = int(row[7 + k * 3])
             if gvote != v[k]:
                 fails.append("基準[%s] %s %s 票 %d != %d" % (case, d, f, gvote, v[k]))
-        if int(row[20]) != fut:
-            fails.append("基準[%s] %s 期貨小計 %s != %d" % (case, d, row[20], fut))
-        if int(row[21]) != opt:
-            fails.append("基準[%s] %s 選擇權小計 %s != %d" % (case, d, row[21], opt))
-        if int(row[22]) != tot:
-            fails.append("基準[%s] %s 總分 %s != %d" % (case, d, row[22], tot))
+        # 小計與總分加了權重之後是小數（畫面四捨五入到兩位），所以用容差比。
+        # 而且要驗 期貨小計 + 選擇權小計 == 總分——分開正規化的話會差一點點，
+        # 那種誤差最難查，所以這裡釘住。
+        def _num2(t):
+            return float(str(t).replace(",", "").replace("+", ""))
+
+        for _ci, _want, _nm in ((20, fut, "期貨小計"), (21, opt, "選擇權小計"),
+                                (22, tot, "總分")):
+            if abs(_num2(row[_ci]) - _want) > 0.006:      # 畫面只留兩位小數
+                fails.append("基準[%s] %s %s %s != %.4f"
+                             % (case, d, _nm, row[_ci], _want))
+        if abs((_num2(row[20]) + _num2(row[21])) - _num2(row[22])) > 0.011:
+            fails.append("基準[%s] %s 期貨小計 + 選擇權小計 != 總分（%s + %s vs %s）"
+                         % (case, d, row[20], row[21], row[22]))
         if len(row) != 23:
             fails.append("基準[%s] %s 欄數 %d != 23" % (case, d, len(row)))
 
     # 圖上的總分序列
     o = results[case + "_opt"]
     sser = [s for s in o["series"] if s.get("name") == "五票總分"][0]
-    if sser["data"] != [e[3] for e in exps[case]]:
-        fails.append("基準[%s] 圖表總分序列與預期不符" % case)
+    if _same_series(sser["data"], [e[3] for e in exps[case]]):
+        fails.append("基準[%s] 圖表總分序列與預期不符：%s"
+                     % (case, _same_series(sser["data"], [e[3] for e in exps[case]])))
     if sser.get("step") != "middle":
         fails.append("總分不是 step line")
     ya = o["yAxis"][1]
@@ -1195,12 +1336,12 @@ for _r in _bd["rows"]:
 _bd_tots = [v for v in
             [s["data"] for s in base_bydate_opt["series"] if s.get("name") == "五票總分"][0]]
 _bd_want = [score(c, _want_bd)[3] for c in chips]
-if _bd_tots != _bd_want:
-    fails.append("換基準日之後總分序列和 Python 重算不符，前幾個 %s vs %s"
-                 % (_bd_tots[:6], _bd_want[:6]))
+_bad_bd = _same_series(_bd_tots, _bd_want)
+if _bad_bd:
+    fails.append("換基準日之後總分序列和 Python 重算不符：%s" % _bad_bd)
 # 不變量：基準取自哪一天，那一天的總分就是 0
 _bd_i = next(i for i, c in enumerate(chips) if c["date"] == _pick_base_date)
-if _bd_tots[_bd_i] != 0:
+if abs(_bd_tots[_bd_i]) > 1e-12:
     fails.append("基準取自 %s，那天的總分應該是 0，實得 %s"
                  % (_pick_base_date, _bd_tots[_bd_i]))
 _bd_tbl = base_bydate_table[::-1]
@@ -1253,15 +1394,6 @@ if "+1" in _lv["blockLabel"]:
 _lv_tot = [s["data"] for s in levelc_opt["series"] if s.get("name") == "五票總分"][0]
 _want_lv = score_modes([{k: c[k] for k in KEYS} for c in chips],
                        "levelc", BASE, _W0, _CV0, _CK0, full=FULL)
-def _same_series(a, b, tol=1e-9):
-    """浮點數列比對。tanh 的尾數在 JS 和 Python 之間差到 1e-16 是正常的，
-    拿 == 去比只會驗到兩邊的 libm 實作一不一樣。"""
-    if len(a) != len(b):
-        return [("len", len(a), len(b))]
-    return [(i, x, y) for i, (x, y) in enumerate(zip(a, b))
-            if (x is None) != (y is None) or (x is not None and abs(x - y) > tol)][:3]
-
-
 _bad = _same_series(_lv_tot, _want_lv)
 if _bad:
     fails.append("類比模式的總分和 Python 重算不符，前幾個差異 %s" % _bad)
@@ -1304,6 +1436,91 @@ for _r in _rs2["rows"]:
 
 print("滿分口數：只在類比模式出現、預設等於 site.json、砍半會讓同樣的偏離得更高分、"
       "重設拉得回來；基準日那天總分一樣是 0")
+
+
+# ---------- 五票權重 ----------
+# 這一節在意三件事：
+#   1. 哪一組權重在哪個模式出現（出現了調了沒反應、或該出現卻沒出現，都很難發現）
+#   2. 調權重真的會改分數，而且改的方式和 Python 重算一致
+#   3. 權重和不可以變成 0 —— 那是分母，整個模式會變 NaN，畫面上只剩空白
+_WSHOW = {"level": ["level"], "levelc": ["level"],
+          "flow": ["flow"], "blend": ["level", "flow"]}
+for _m, _want_grps in _WSHOW.items():
+    for _r in wt[_m]["ui"]["rows"]:
+        for _g in ("level", "flow"):
+            _shown = _r["wShown"].get(_g)
+            _should = _g in _want_grps
+            if _shown != _should:
+                fails.append("%s 模式下 %s 的「%s權重」顯示狀態是 %s，應該是 %s"
+                             % (_m, _r["key"], "水位" if _g == "level" else "操作",
+                                _shown, _should))
+        for _g in ("level", "flow"):
+            if _r["w"][_g] != WEIGHTS[_g][_r["key"]]:
+                fails.append("%s 模式下 %s 的 %s 權重是 %s，應該是 site.json 的 %s"
+                             % (_m, _r["key"], _g, _r["w"][_g], WEIGHTS[_g][_r["key"]]))
+    # 不管權重怎麼設，總分軸永遠是 −5~+5（這就是正規化的意義）
+    if wt[_m]["tot"]["axis"] != [-5, 5]:
+        fails.append("%s 模式的總分軸是 %s，正規化之後應該永遠是 −5~+5"
+                     % (_m, wt[_m]["tot"]["axis"]))
+
+# 權重 ≠ 1 的票要在表頭標出來（「票」那一欄顯示的是沒加權的原始票，
+# 不標的話看到小計和票數對不起來會以為算錯）
+if "×2" not in wt["level"]["head"]:
+    fails.append("第 1 票權重是 2，表頭應該標 ×2，實得 %r" % wt["level"]["head"][:160])
+if "×1" in wt["level"]["head"]:
+    fails.append("權重是 1 的票不該標 ×1（五個 ×1 會把表頭塞滿）")
+if "×2/" not in wt["blend"]["head"]:
+    fails.append("加權模式兩組權重可能不同，表頭應該寫成 ×2/×2 這種形式，實得 %r"
+                 % wt["blend"]["head"][:160])
+
+# 權重 2 → 1：剩餘口數模式應該退回「五票等權」，而且等於 Python 用全 1 重算
+_W1 = {"level": dict(WEIGHTS["level"], foreign_fut=1), "flow": WEIGHTS["flow"]}
+_want_w1 = [weigh(score(c)[0], "level", _W1)[3] for c in chips]
+_bad = _same_series(wt["level_w1"]["tot"]["data"], _want_w1)
+if _bad:
+    fails.append("第 1 票權重改成 1 之後，總分和 Python 重算不符：%s" % _bad)
+if not _same_series(wt["level_w1"]["tot"]["data"], wt["level"]["tot"]["data"]):
+    fails.append("權重從 2 改成 1，總分完全沒變——輸入框多半沒接到計分")
+if "×2" in wt["level_w1"]["head"]:
+    fails.append("權重改回 1 之後表頭不該還留著 ×2")
+
+# 權重 0：那一票完全不計分，其餘四票重新分配（分母變成 4）
+_W0 = {"level": dict(WEIGHTS["level"], foreign_fut=0), "flow": WEIGHTS["flow"]}
+_want_w0 = [weigh(score(c)[0], "level", _W0)[3] for c in chips]
+_bad = _same_series(wt["level_w0"]["tot"]["data"], _want_w0)
+if _bad:
+    fails.append("第 1 票權重設 0 之後，總分和 Python 重算不符：%s" % _bad)
+# 第 1 票權重 0 時，它的票無論正負都不該影響總分——拿兩天來驗
+_flip = [i for i in range(1, len(chips))
+         if score(chips[i])[0][0] != score(chips[i - 1])[0][0]
+         and score(chips[i])[0][1:] == score(chips[i - 1])[0][1:]]
+if _flip:
+    _i = _flip[0]
+    _a, _b2 = wt["level_w0"]["tot"]["data"][_i], wt["level_w0"]["tot"]["data"][_i - 1]
+    if abs(_a - _b2) > 1e-9:
+        fails.append("第 1 票權重是 0，但只有它翻號的兩天（%s / %s）總分卻不同：%s vs %s"
+                     % (chips[_i - 1]["date"], chips[_i]["date"], _b2, _a))
+
+# 全部設 0 會被擋下來：最後一個不可以變成 0，否則權重和＝分母＝0
+_az = wt["level_allzero"]["ui"]["rows"]
+if sum(r["w"]["level"] for r in _az) <= 0:
+    fails.append("五票的水位權重全變成 0 了——權重和是分母，最後一個必須被擋下來")
+_az_tot = [v for v in (wt["level_allzero"]["tot"]["data"] or []) if v is not None]
+if not _az_tot or any(v != v for v in _az_tot):          # v != v → NaN
+    fails.append("權重全設 0 之後總分出現 NaN 或整串不見了")
+
+# 重設為預設要把權重也拉回去（不是只拉基準和滿分口數）
+for _r in wt["after_reset"]["ui"]["rows"]:
+    for _g in ("level", "flow"):
+        if _r["w"][_g] != WEIGHTS[_g][_r["key"]]:
+            fails.append("按了重設，%s 的 %s 權重應該回到 %s，實得 %s"
+                         % (_r["key"], _g, WEIGHTS[_g][_r["key"]], _r["w"][_g]))
+if not any("vs 預設" in k for k in wt["level_w1"]["ui"]["stats"]):
+    fails.append("調過權重之後統計卡應該出現「vs 預設設定」")
+
+print("五票權重：水位組／操作組依模式顯示、預設等於 site.json、改權重會改分數且與 "
+      "Python 一致、設 0 等於不計分、全 0 被擋下來、重設拉得回來；"
+      "總分軸永遠 −5~+5")
 
 
 # ---------- 大盤融資維持率 ----------
@@ -1472,12 +1689,13 @@ for _which, _k2, _k3 in (("all", "top10_trader", "top10_specific"),
              sgn(r[_k3] - _p2_base[_k3]),
              sgn(r["foreign_opt"] - _p2_base["foreign_opt"]),
              sgn(r["dealer_opt"] - _p2_base["dealer_opt"])]
-        _want_total.append(sum(v))
+        _want_total.append(weigh(v, "level")[3])      # 權重不分口徑，兩邊同一組
     _got_total = scope_series[_which].get("五票總分")
-    if _got_total != _want_total:
+    if _same_series(_got_total or [], _want_total):
         fails.append("%s 口徑的總分不對：前 5 筆 %s vs 應為 %s"
                      % (_which, (_got_total or [])[:5], _want_total[:5]))
-if scope_series["all"].get("五票總分") == scope_series["front"].get("五票總分"):
+if not _same_series(scope_series["all"].get("五票總分") or [],
+                    scope_series["front"].get("五票總分") or []):
     fails.append("兩種口徑算出完全一樣的總分——這組測試資料是故意反號的，不可能相同，"
                  "切換多半沒有真的生效")
 print("口徑切換：未補齊時「近月」鎖住；補齊後可切，數列、序列名稱、"

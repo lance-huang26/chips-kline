@@ -14,9 +14,11 @@
 
 import argparse
 import datetime as dt
+import errno
 import json
 import os
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -63,6 +65,43 @@ def settlements(dates, overrides):
         if s in have:
             out.append(s)
     return sorted(set(out))
+
+
+def _write_atomic(path, write_fn):
+    """先寫暫存檔再 os.replace，和 store.py 的歷史檔同一套作法。
+
+    原本這裡是直接 open(path, "w")，而那會先把舊檔清成 0 再開始寫。
+    中途失敗的話（磁碟滿了、Ctrl-C、程式爆掉）就會留下一個寫到一半的 site.json，
+    網頁打開是空白或 JSON 解析錯誤，而原本好好的那份已經沒了。
+    2026/12 真的踩到一次：磁碟滿了，剛好是 open() 本身就失敗才逃過一劫。
+
+    暫存檔寫在同一個目錄，os.replace 才會是同一個檔案系統上的原子操作。
+    失敗時暫存檔會被清掉，舊的 site.json 一個位元組都不會動。
+    """
+    d = os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            write_fn(f)
+            f.flush()
+            os.fsync(f.fileno())        # 確定真的落地，不然 replace 之後才失敗更糟
+        # mkstemp 開出來是 0600，直接 replace 會把原本 0644 的檔案權限改掉
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException as e:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+            raise SystemExit(
+                "磁碟空間不足，寫不出 %s。\n"
+                "       原本那份沒有被動到（先寫暫存檔再置換），網頁還是好的。\n"
+                "       清出空間之後再跑一次 python3 build_site.py 就好。"
+                % os.path.basename(path))
+        raise
 
 
 def build(quiet=False):
@@ -153,6 +192,37 @@ def build(quiet=False):
                 % (col, q, format(baselines[col], ",")))
         full_scales[col] = int(round(v))
 
+    # 五票的權重。兩組：
+    #   level  給「剩餘口數」「剩餘口數·類比」，以及「加權」的水位半邊
+    #   flow   給「今日操作」，以及「加權」的操作半邊
+    # 權重不分十大的兩種口徑——它講的是「這一票有多重要」，和單位無關。
+    #
+    # 總分會正規化回 −5~+5（加權和 ÷ 權重和 × 5），所以權重和不必剛好是 5，
+    # 但不能全是 0：那樣分母會是 0，整個模式會變成 NaN 而且畫面上只會看到空白。
+    vote_keys = ["foreign_fut", "top10_trader", "top10_specific",
+                 "foreign_opt", "dealer_opt"]
+    raw_w = cfg.get("weights") or {}
+    weights = {}
+    for grp in ("level", "flow"):
+        g = raw_w.get(grp)
+        if not isinstance(g, dict):
+            raise SystemExit("config.json 的 weights 少了「%s」那一組" % grp)
+        missing = [k for k in vote_keys if k not in g]
+        if missing:
+            raise SystemExit("config.json 的 weights.%s 少了 %s" % (grp, missing))
+        extra = [k for k in g if k not in vote_keys]
+        if extra:
+            raise SystemExit("config.json 的 weights.%s 有不認得的欄位 %s" % (grp, extra))
+        vals = {}
+        for k in vote_keys:
+            w = g[k]
+            if not isinstance(w, (int, float)) or isinstance(w, bool) or w < 0:
+                raise SystemExit("weights.%s.%s = %r，權重要是 0 或正數" % (grp, k, w))
+            vals[k] = w
+        if sum(vals.values()) <= 0:
+            raise SystemExit("weights.%s 全部是 0——權重和是分母，不能為 0" % grp)
+        weights[grp] = vals
+
     # 大盤融資維持率。和籌碼是兩套獨立的來源，日期不保證一樣多
     # （剛加這個功能時只有最近 90 天，籌碼卻有一整年），所以前端是照日期對齊，
     # 不是照索引。這裡只送合併口徑那一個數字，上市／上櫃分開的值留在
@@ -169,6 +239,7 @@ def build(quiet=False):
         "baselinePresets": cfg.get("baselinePresets", {}),
         "fullScales": full_scales,
         "fullScaleQuantile": q,
+        "weights": weights,
         "defaultWindow": cfg["defaultWindow"],
         "defaultLargeScope": cfg.get("defaultLargeScope", "all"),
         "defaultScoreMode": cfg.get("defaultScoreMode", "level"),
@@ -182,13 +253,14 @@ def build(quiet=False):
         "stocks": [{"code": c, "name": names[c], "rows": by_code[c]} for c in codes],
     }
 
-    with open(SITE_JSON, "w", encoding="utf-8") as f:
-        json.dump(site, f, ensure_ascii=False, separators=(",", ":"))
+    _write_atomic(SITE_JSON, lambda f: json.dump(
+        site, f, ensure_ascii=False, separators=(",", ":")))
     # file:// 直開時 fetch 會被 CORS 擋掉，附一份 <script> 版備援
-    with open(SITE_JS, "w", encoding="utf-8") as f:
+    def _js(f):
         f.write("window.__SITE__ = ")
         json.dump(site, f, ensure_ascii=False, separators=(",", ":"))
         f.write(";\n")
+    _write_atomic(SITE_JS, _js)
 
     # 剛加進 config 但還沒補抓股價的股票，rows 會是空的。
     # 這裡不能當成錯誤中止——workflow 是「先跑測試（會呼叫 build_site）再補抓股價」，
@@ -230,6 +302,10 @@ def build(quiet=False):
         print("  滿分口數（|偏離| p%s）：%s" % (
             q, "、".join("%s=%s" % (k, format(full_scales[k], ","))
                          for k in store.CHIP_COLS[1:])))
+        for grp, nm in (("level", "水位"), ("flow", "操作")):
+            print("  %s權重（和 %g）：%s" % (
+                nm, sum(weights[grp].values()),
+                "、".join("%s=%g" % (k, weights[grp][k]) for k in vote_keys)))
         print("  結算日 %d 個：%s" % (len(site["settlements"]),
                                     ", ".join(site["settlements"])))
         print("  已寫出 data/site.json（%.0f KB）與 data/site.js"
