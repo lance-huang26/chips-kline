@@ -41,7 +41,17 @@
   var UP = '#d93b30', DOWN = '#12996b';
   var UP_SOFT = 'rgba(217,59,48,0.09)', DOWN_SOFT = 'rgba(18,153,107,0.09)';
   var SCORE_COLOR = '#2a78d6';
-  var COMPARE_COLORS = ['#eb6834', '#1baf7a', '#eda100', '#4a3aa7', '#e87ba4', '#2a78d6'];
+  /* 三檔比較模式的線色。原本只有 6 色、用 i % length 取，
+   * 加到第 7 檔（2026/12 加聯發科）就和第 1 檔同色了——兩條線同色比沒有圖還糟，
+   * 因為看起來像一條在亂跳。現在列 10 色，超過的用 HSL 現算一個沒用過的色相，
+   * 所以之後再加幾檔都不會撞。 */
+  var COMPARE_COLORS = ['#eb6834', '#1baf7a', '#eda100', '#4a3aa7', '#e87ba4',
+                        '#2a78d6', '#0f9bb5', '#9b2f6f', '#5f7d17', '#3c4858'];
+  function compareColor(i) {
+    if (i < COMPARE_COLORS.length) return COMPARE_COLORS[i];
+    // 黃金角繞色相環，相鄰的永遠差很多；亮度壓在 38% 讓淺色底看得清楚
+    return 'hsl(' + ((i * 137.508) % 360).toFixed(1) + ',62%,38%)';
+  }
 
   // ---------------------------------------------------------------- 狀態
   var S = {
@@ -1342,7 +1352,7 @@
           lineStyle: { width: 2 },
           // 五個顏色都驗過色盲可辨（最差相鄰 ΔE 9.2 deutan）；
           // 藍色刻意排最後，前四檔才不會撞到右軸總分線的藍
-          color: COMPARE_COLORS[i % COMPARE_COLORS.length],
+          color: compareColor(i),
           emphasis: { focus: 'series' }, z: 4
         });
       });
